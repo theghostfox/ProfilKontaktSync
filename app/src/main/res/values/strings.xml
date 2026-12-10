@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ProfilKontaktSync</string>
+    <string name="import_share_label">In ProfilKontaktSync importieren</string>
+</resources>
