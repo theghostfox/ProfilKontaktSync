@@ -17,6 +17,20 @@ data class EmailEntry(
 )
 
 @Serializable
+data class PostalEntry(
+    val street: String = "",
+    val city: String = "",
+    val region: String = "",
+    val postcode: String = "",
+    val country: String = "",
+    val type: Int = 1, // ContactsContract.CommonDataKinds.StructuredPostal.TYPE_HOME
+    val label: String? = null
+) {
+    val isBlank: Boolean
+        get() = listOf(street, city, region, postcode, country).all { it.isBlank() }
+}
+
+@Serializable
 data class SyncContact(
     val displayName: String,
     val givenName: String = "",
@@ -25,12 +39,21 @@ data class SyncContact(
     val emails: List<EmailEntry> = emptyList(),
     val organization: String = "",
     val title: String = "",
-    val note: String = ""
+    val note: String = "",
+    val addresses: List<PostalEntry> = emptyList(),
+    /** "JJJJ-MM-TT" oder ohne Jahr "--MM-TT". */
+    val birthday: String = "",
+    /** Bilddatei als Base64; wird erst beim Exportieren geladen, da Fotos viel Speicher brauchen. */
+    val photoBase64: String? = null
 )
 
 data class LocalContactRecord(
     val contactId: Long,
-    val rawContactId: Long,
+    /** Teil des Kontakts, in den geschrieben werden darf; null, wenn er z. B. nur aus WhatsApp stammt. */
+    val writableRawContactId: Long?,
+    /** Beliebiger Teil des Kontakts, um einen neuen Eintrag damit zu verknüpfen. */
+    val anyRawContactId: Long,
+    val hasPhoto: Boolean,
     val contact: SyncContact
 )
 
@@ -42,6 +65,7 @@ data class SyncPayload(
     val contacts: List<SyncContact> = emptyList()
 )
 
+/** Reihenfolge entspricht der Sortierung in der Vorschau. */
 enum class MergeAction {
     CREATE_NEW,
     UPDATE_EXISTING,
@@ -55,8 +79,13 @@ data class MergeItem(
     val action: MergeAction,
     val addedPhones: List<PhoneEntry> = emptyList(),
     val addedEmails: List<EmailEntry> = emptyList(),
+    val addedAddresses: List<PostalEntry> = emptyList(),
     val addedOrganization: String? = null,
     val addedNote: String? = null,
+    val addedBirthday: String? = null,
+    val addedPhotoBase64: String? = null,
+    /** Hinweis, warum dieser Eintrag geprüft werden sollte. */
+    val hint: String? = null,
     val selected: Boolean = action != MergeAction.SKIP_IDENTICAL
 )
 

@@ -18,7 +18,6 @@ import io.github.profilkontaktsync.ui.theme.ProfilKontaktSyncTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
-    private var pendingIncomingUri: Uri? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -26,8 +25,8 @@ class MainActivity : ComponentActivity() {
         val granted = hasContactPermissions()
         viewModel.onPermissionStatusChanged(granted)
         if (granted) {
-            pendingIncomingUri?.let { uri ->
-                pendingIncomingUri = null
+            viewModel.pendingIncomingUri?.let { uri ->
+                viewModel.pendingIncomingUri = null
                 viewModel.importFromUri(uri, "Empfangen aus anderem Profil")
             }
         }
@@ -54,9 +53,10 @@ class MainActivity : ComponentActivity() {
 
         val granted = hasContactPermissions()
         viewModel.onPermissionStatusChanged(granted)
-        handleIncomingIntent(intent)
+        // Nach dem Drehen liegt derselbe Intent noch vor und würde den Import erneut starten
+        if (savedInstanceState == null) handleIncomingIntent(intent)
 
-        if (!granted) {
+        if (!granted && savedInstanceState == null) {
             requestNeededPermissions()
         }
 
@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
             if (hasContactPermissions()) {
                 viewModel.importFromUri(uri, "Empfangen aus anderem Profil / Datei")
             } else {
-                pendingIncomingUri = uri
+                viewModel.pendingIncomingUri = uri
             }
         }
     }

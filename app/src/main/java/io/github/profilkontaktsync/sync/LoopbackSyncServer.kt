@@ -1,13 +1,6 @@
 package io.github.profilkontaktsync.sync
 
 import io.github.profilkontaktsync.model.SyncPayload
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
@@ -15,6 +8,14 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * Minimaler, streng lokaler HTTP-Server auf 127.0.0.1 (Loopback).
@@ -23,11 +24,16 @@ import java.security.MessageDigest
 class LoopbackSyncServer(
     private val port: Int,
     private val pin: String,
-    private val payloadProvider: () -> SyncPayload
+    private val payloadProvider: () -> SyncPayload,
+    /** Kontakte wurden vollständig übertragen. */
+    private val onDelivered: () -> Unit,
+    /** Zu viele falsche PINs; der Aufrufer muss den Server beenden. */
+    private val onLockedOut: () -> Unit
 ) {
     private val json = Json { prettyPrint = false; encodeDefaults = true }
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private val failedAttempts = AtomicInteger(0)
 
     fun start(scope: CoroutineScope) {
         stop()
@@ -40,7 +46,8 @@ class LoopbackSyncServer(
                 try {
                     val client = socket.accept()
                     launch(Dispatchers.IO) {
-                        handleClient(client)
+                        // Ein abgebrochener Client darf den Server nicht mitreißen
+                        runCatching { handleClient(client) }
                     }
                 } catch (_: Exception) {
                     if (socket.isClosed) break
@@ -92,14 +99,17 @@ class LoopbackSyncServer(
 
             if (path == "/contacts") {
                 val providedPin = headers["x-sync-pin"].orEmpty()
-                if (!constantTimeEquals(providedPin, pin)) {
+                val isLockedOut = failedAttempts.get() >= MAX_FAILED_ATTEMPTS
+                if (isLockedOut || !constantTimeEquals(providedPin, pin)) {
                     writeResponse(sock, 401, "Unauthorized", "{\"error\":\"Falsche Sync-PIN\"}")
+                    if (failedAttempts.incrementAndGet() == MAX_FAILED_ATTEMPTS) onLockedOut()
                     return
                 }
 
                 val payload = payloadProvider()
                 val body = json.encodeToString(payload)
                 writeResponse(sock, 200, "OK", body)
+                onDelivered()
                 return
             }
 
@@ -127,5 +137,9 @@ class LoopbackSyncServer(
         val ab = a.toByteArray(StandardCharsets.UTF_8)
         val bb = b.toByteArray(StandardCharsets.UTF_8)
         return MessageDigest.isEqual(ab, bb)
+    }
+
+    companion object {
+        const val MAX_FAILED_ATTEMPTS = 5
     }
 }

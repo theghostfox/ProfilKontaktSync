@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -70,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import io.github.profilkontaktsync.model.MergeAction
 import io.github.profilkontaktsync.model.MergeItem
 import io.github.profilkontaktsync.model.MergePlan
+import io.github.profilkontaktsync.sync.LoopbackSyncService
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,6 +83,7 @@ fun MainScreen(
     val state by viewModel.uiState.collectAsState()
     val serverState by viewModel.serverState.collectAsState()
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showPinDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -216,6 +217,13 @@ fun MainScreen(
                     )
                 }
 
+                serverState.message?.let { msg ->
+                    StatusBanner(text = msg, isError = false, onDismiss = { LoopbackSyncService.clearMessages() })
+                }
+                serverState.error?.let { err ->
+                    StatusBanner(text = err, isError = true, onDismiss = { LoopbackSyncService.clearMessages() })
+                }
+
                 // WEG 1: Cross-Profile Share (Empfohlen, komplett offline ohne Netzwerk-Recht)
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
@@ -259,16 +267,21 @@ fun MainScreen(
                             Text(
                                 text = "2. Lokaler Direktsync (127.0.0.1)",
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
                             )
-                            AssistChip(
-                                onClick = { showSettingsDialog = true },
-                                label = { Text("PIN: ${state.syncPin}") }
-                            )
+                            serverState.pin?.let { pin ->
+                                Text(
+                                    text = "PIN $pin",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                         Text(
                             text = "Starte im Quellprofil den lokalen Server (nur 127.0.0.1:${state.syncPort}, nie im WLAN/Internet) " +
-                                "und rufe die Kontakte im anderen Profil per Klick ab. (Benötigt GrapheneOS-Netzwerk-Berechtigung.)",
+                                "und rufe die Kontakte im anderen Profil mit der angezeigten PIN ab. Er beendet sich nach der Übertragung oder nach 5 Minuten. (Benötigt GrapheneOS-Netzwerk-Berechtigung.)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -302,7 +315,7 @@ fun MainScreen(
                             }
 
                             Button(
-                                onClick = { viewModel.pullFromLoopbackServer() },
+                                onClick = { showPinDialog = true },
                                 enabled = state.hasContactPermission && !state.isBusy && !serverState.running,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -314,7 +327,7 @@ fun MainScreen(
 
                         if (serverState.running) {
                             Text(
-                                text = "Server aktiv auf 127.0.0.1:${serverState.port} · Jetzt ins andere Profil wechseln und 'Abrufen' tippen.",
+                                text = "Server aktiv auf 127.0.0.1:${serverState.port} · Jetzt ins andere Profil wechseln, 'Abrufen' tippen und die PIN eingeben.",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -334,7 +347,7 @@ fun MainScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Importiert beliebige .vcf-Dateien (z. B. aus dem beiliegenden WhatsApp-Web-Extraktor oder einem Backup) duplikatfrei in dieses Profil.",
+                            text = "Importiert beliebige .vcf-Dateien (z. B. aus dem beiliegenden WhatsApp-Web-Extraktor oder einem Backup) duplikatfrei in dieses Profil. Gesichert werden Name, Nummern, E-Mails, Adressen, Geburtstag, Firma, Notiz und Foto (verkleinert) – andere Felder wie Webseiten oder Gruppen nicht.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -410,8 +423,19 @@ fun MainScreen(
         MergePreviewDialog(
             plan = plan,
             onToggleItem = { viewModel.toggleMergeItemSelection(it) },
+            onSelectAll = { viewModel.setAllMergeItemsSelected(it) },
             onConfirm = { viewModel.confirmMergePlan() },
             onDismiss = { viewModel.dismissMergePlan() }
+        )
+    }
+
+    if (showPinDialog) {
+        PinEntryDialog(
+            onConfirm = { pin ->
+                showPinDialog = false
+                viewModel.pullFromLoopbackServer(pin)
+            },
+            onDismiss = { showPinDialog = false }
         )
     }
 
@@ -419,9 +443,8 @@ fun MainScreen(
     if (showSettingsDialog) {
         LoopbackSettingsDialog(
             currentPort = state.syncPort,
-            currentPin = state.syncPin,
-            onSave = { port, pin ->
-                viewModel.updateLoopbackConfig(port, pin)
+            onSave = { port ->
+                viewModel.updateLoopbackPort(port)
                 showSettingsDialog = false
             },
             onDismiss = { showSettingsDialog = false }
@@ -480,6 +503,7 @@ private fun StatusBanner(
 private fun MergePreviewDialog(
     plan: MergePlan,
     onToggleItem: (String) -> Unit,
+    onSelectAll: (Boolean) -> Unit,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -499,15 +523,21 @@ private fun MergePreviewDialog(
             if (plan.newCount == 0 && plan.updateCount == 0) {
                 Text("Alle ${plan.skipCount} Kontakte sind in diesem Profil bereits vollständig vorhanden. Es gibt nichts zu ändern.")
             } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 360.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items(plan.items, key = { it.id }) { item ->
-                        MergeRow(item = item, onToggle = { onToggleItem(item.id) })
-                        HorizontalDivider(thickness = 0.5.dp)
+                Column {
+                    Row {
+                        TextButton(onClick = { onSelectAll(true) }) { Text("Alle auswählen") }
+                        TextButton(onClick = { onSelectAll(false) }) { Text("Keine") }
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(plan.items, key = { it.id }) { item ->
+                            MergeRow(item = item, onToggle = { onToggleItem(item.id) })
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
                     }
                 }
             }
@@ -595,10 +625,15 @@ private fun MergeRow(item: MergeItem, onToggle: () -> Unit) {
                     if (!item.addedOrganization.isNullOrBlank()) {
                         parts.add("+Firma: ${item.addedOrganization}")
                     }
+                    if (item.addedAddresses.isNotEmpty()) parts.add("+Adresse")
+                    if (!item.addedBirthday.isNullOrBlank()) parts.add("+Geburtstag")
+                    if (!item.addedPhotoBase64.isNullOrBlank()) parts.add("+Foto")
                     if (!item.addedNote.isNullOrBlank()) {
                         parts.add("+Notiz")
                     }
-                    "Ergänzen: ${parts.joinToString(" · ")}"
+                    val targetName = item.existing?.contact?.displayName.orEmpty()
+                    val target = if (targetName != item.incoming.displayName) " bei „$targetName“" else ""
+                    "Ergänzen$target: ${parts.joinToString(" · ")}"
                 }
                 MergeAction.SKIP_IDENTICAL -> "Bereits vorhanden (übersprungen)"
             }
@@ -607,19 +642,57 @@ private fun MergeRow(item: MergeItem, onToggle: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            item.hint?.let { hint ->
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
     }
 }
 
 @Composable
+private fun PinEntryDialog(
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var pin by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("PIN eingeben") },
+        text = {
+            OutlinedTextField(
+                value = pin,
+                onValueChange = { input -> pin = input.filter { it.isDigit() }.take(6) },
+                label = { Text("PIN aus dem anderen Profil") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(pin) }, enabled = pin.length == 6) {
+                Text("Abrufen")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Abbrechen")
+            }
+        }
+    )
+}
+
+@Composable
 private fun LoopbackSettingsDialog(
     currentPort: Int,
-    currentPin: String,
-    onSave: (String, String) -> Unit,
+    onSave: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var port by remember { mutableStateOf(currentPort.toString()) }
-    var pin by remember { mutableStateOf(currentPin) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -627,7 +700,7 @@ private fun LoopbackSettingsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    "In beiden Profilen müssen Port und PIN identisch sein.",
+                    "In beiden Profilen muss derselbe Port eingestellt sein.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -638,17 +711,10 @@ private fun LoopbackSettingsDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = pin,
-                    onValueChange = { pin = it },
-                    label = { Text("Gemeinsame Sync-PIN") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(port, pin) }) {
+            Button(onClick = { onSave(port) }) {
                 Text("Speichern")
             }
         },

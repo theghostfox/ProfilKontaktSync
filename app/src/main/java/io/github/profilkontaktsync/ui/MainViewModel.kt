@@ -11,12 +11,17 @@ import androidx.lifecycle.viewModelScope
 import io.github.profilkontaktsync.data.ContactsRepository
 import io.github.profilkontaktsync.data.VCardCodec
 import io.github.profilkontaktsync.model.LocalContactRecord
+import io.github.profilkontaktsync.model.MergeAction
 import io.github.profilkontaktsync.model.MergePlan
+import io.github.profilkontaktsync.model.SyncContact
 import io.github.profilkontaktsync.model.SyncPayload
 import io.github.profilkontaktsync.sync.ContactMerger
 import io.github.profilkontaktsync.sync.LoopbackSyncClient
 import io.github.profilkontaktsync.sync.LoopbackSyncService
 import io.github.profilkontaktsync.sync.ProfileHelper
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +30,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import java.io.File
 
 data class MainUiState(
     val profileLabel: String = "Privatprofil",
@@ -36,8 +40,7 @@ data class MainUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val pendingMergePlan: MergePlan? = null,
-    val syncPort: Int = LoopbackSyncService.DEFAULT_PORT,
-    val syncPin: String = LoopbackSyncService.DEFAULT_PIN
+    val syncPort: Int = LoopbackSyncService.DEFAULT_PORT
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -50,13 +53,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(
             profileLabel = ProfileHelper.getProfileLabel(application),
             isWorkProfile = ProfileHelper.isWorkProfile(application),
-            syncPort = prefs.getInt(KEY_PORT, LoopbackSyncService.DEFAULT_PORT),
-            syncPin = prefs.getString(KEY_PIN, LoopbackSyncService.DEFAULT_PIN)
-                ?: LoopbackSyncService.DEFAULT_PIN
+            syncPort = prefs.getInt(KEY_PORT, LoopbackSyncService.DEFAULT_PORT)
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
     val serverState: StateFlow<LoopbackSyncService.ServerStatus> = LoopbackSyncService.serverState
+
+    /** Geteilte Datei, die auf die Kontaktberechtigung wartet; hier abgelegt, damit sie ein Drehen übersteht. */
+    var pendingIncomingUri: Uri? = null
 
     fun onPermissionStatusChanged(granted: Boolean) {
         _uiState.update { it.copy(hasContactPermission = granted) }
@@ -66,8 +70,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshLocalContacts() {
+        // Läuft gerade ein Import oder Schreibvorgang, lädt der die Liste am Ende selbst neu
+        if (_uiState.value.isBusy) return
+        _uiState.update { it.copy(isBusy = true) }
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
             val contacts = withContext(Dispatchers.IO) {
                 runCatching { repo.loadAllLocalContacts() }.getOrElse { emptyList() }
             }
@@ -80,14 +86,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateLoopbackConfig(portText: String, pinText: String) {
+    fun updateLoopbackPort(portText: String) {
         val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 } ?: LoopbackSyncService.DEFAULT_PORT
-        val pin = pinText.trim().ifBlank { LoopbackSyncService.DEFAULT_PIN }
-        prefs.edit().putInt(KEY_PORT, port).putString(KEY_PIN, pin).apply()
+        prefs.edit().putInt(KEY_PORT, port).apply()
         _uiState.update {
             it.copy(
                 syncPort = port,
-                syncPin = pin,
                 statusMessage = "Loopback-Einstellungen gespeichert (Port $port)"
             )
         }
@@ -98,15 +102,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val contacts = repo.loadAllLocalContacts().map { it.contact }
+                    val contacts = repo.loadAllLocalContacts()
                     if (contacts.isEmpty()) error("Keine Kontakte in diesem Profil gefunden.")
-                    val vcardContent = VCardCodec.encode(contacts)
                     val exportDir = File(getApplication<Application>().cacheDir, "sync_exports").apply {
                         mkdirs()
                     }
                     val fileName = "Kontakte_${_uiState.value.profileLabel}.vcf"
                     val vcfFile = File(exportDir, fileName)
-                    vcfFile.writeText(vcardContent, Charsets.UTF_8)
+                    vcfFile.outputStream().use { writeVCards(contacts, it) }
 
                     val uri = FileProvider.getUriForFile(
                         getApplication(),
@@ -140,10 +143,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isBusy = true, errorMessage = null) }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val contacts = repo.loadAllLocalContacts().map { it.contact }
-                    val vcard = VCardCodec.encode(contacts)
-                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(vcard.toByteArray(Charsets.UTF_8))
+                    val contacts = repo.loadAllLocalContacts()
+                    // "wt" kürzt eine vorhandene, längere Datei; sonst bliebe am Ende alter Inhalt stehen
+                    getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        writeVCards(contacts, out)
                     } ?: error("Konnte Datei nicht schreiben.")
                     contacts.size
                 }
@@ -161,22 +164,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun writeVCards(contacts: List<LocalContactRecord>, out: OutputStream) {
+        val writer = out.bufferedWriter(Charsets.UTF_8)
+        contacts.forEach { VCardCodec.encodeTo(writer, repo.withPhoto(it)) }
+        writer.flush()
+    }
+
+    private fun readContacts(input: InputStream): List<SyncContact> {
+        val reader = input.bufferedReader(Charsets.UTF_8)
+        reader.mark(1)
+        var first = reader.read()
+        while (first != -1 && (first.toChar().isWhitespace() || first == 0xFEFF)) {
+            reader.mark(1)
+            first = reader.read()
+        }
+        if (first == -1) return emptyList()
+        reader.reset()
+        return if (first.toChar() == '{') {
+            json.decodeFromString(SyncPayload.serializer(), reader.readText()).contacts
+        } else {
+            VCardCodec.decode(reader.lineSequence())
+        }
+    }
+
     fun importFromUri(uri: Uri, sourceLabel: String = "Importierte Datei") {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val rawText = getApplication<Application>().contentResolver.openInputStream(uri)
-                        ?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() }
+                    val incomingContacts = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?.use(::readContacts)
                         ?: error("Datei konnte nicht gelesen werden.")
-
-                    val trimmed = rawText.trimStart()
-                    val incomingContacts = if (trimmed.startsWith("{")) {
-                        json.decodeFromString(SyncPayload.serializer(), trimmed).contacts
-                    } else {
-                        VCardCodec.decode(rawText)
-                    }
 
                     if (incomingContacts.isEmpty()) {
                         error("Keine gültigen Kontakte in der Datei gefunden.")
@@ -209,7 +227,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val intent = Intent(getApplication(), LoopbackSyncService::class.java).apply {
             action = LoopbackSyncService.ACTION_START
             putExtra(LoopbackSyncService.EXTRA_PORT, state.syncPort)
-            putExtra(LoopbackSyncService.EXTRA_PIN, state.syncPin)
             putExtra(LoopbackSyncService.EXTRA_PROFILE_NAME, state.profileLabel)
         }
         ContextCompat.startForegroundService(getApplication(), intent)
@@ -222,14 +239,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         getApplication<Application>().startService(intent)
     }
 
-    fun pullFromLoopbackServer() {
+    fun pullFromLoopbackServer(pin: String) {
         viewModelScope.launch {
             val state = _uiState.value
             _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
-            val fetchResult = LoopbackSyncClient.fetchFromLocalhost(state.syncPort, state.syncPin)
+            val fetchResult = LoopbackSyncClient.fetchFromLocalhost(state.syncPort, pin.trim())
 
-            fetchResult.onSuccess { payload ->
-                val plan = withContext(Dispatchers.IO) {
+            fetchResult.mapCatching { payload ->
+                withContext(Dispatchers.IO) {
                     val existing = repo.loadAllLocalContacts()
                     ContactMerger.buildMergePlan(
                         sourceLabel = "Direktsync von ${payload.sourceProfile}",
@@ -237,6 +254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         existingContacts = existing
                     )
                 }
+            }.onSuccess { plan ->
                 _uiState.update { it.copy(isBusy = false, pendingMergePlan = plan) }
             }.onFailure { err ->
                 _uiState.update {
@@ -261,14 +279,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAllMergeItemsSelected(selected: Boolean) {
+        _uiState.update { state ->
+            val plan = state.pendingMergePlan ?: return@update state
+            val updatedItems = plan.items.map { item ->
+                if (item.action == MergeAction.SKIP_IDENTICAL) item else item.copy(selected = selected)
+            }
+            state.copy(pendingMergePlan = plan.copy(items = updatedItems))
+        }
+    }
+
     fun dismissMergePlan() {
         _uiState.update { it.copy(pendingMergePlan = null) }
     }
 
     fun confirmMergePlan() {
+        // Plan sofort entnehmen: Ein zweiter Tipp findet keinen mehr und kann nichts doppelt anlegen
         val plan = _uiState.value.pendingMergePlan ?: return
+        _uiState.update { it.copy(pendingMergePlan = null, isBusy = true, errorMessage = null) }
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
             val applyResult = withContext(Dispatchers.IO) {
                 repo.applyMergeItems(plan.items)
             }
@@ -284,7 +313,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isBusy = false,
-                    pendingMergePlan = null,
                     localContacts = updatedContacts,
                     statusMessage = summary
                 )
@@ -298,6 +326,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val KEY_PORT = "loopback_port"
-        private const val KEY_PIN = "loopback_pin"
     }
 }

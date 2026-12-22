@@ -15,17 +15,24 @@ import androidx.core.app.ServiceCompat
 import io.github.profilkontaktsync.MainActivity
 import io.github.profilkontaktsync.data.ContactsRepository
 import io.github.profilkontaktsync.model.SyncPayload
+import java.security.SecureRandom
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 class LoopbackSyncService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: LoopbackSyncServer? = null
+    private var autoStopJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -36,7 +43,8 @@ class LoopbackSyncService : Service() {
         }
 
         val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
-        val pin = intent?.getStringExtra(EXTRA_PIN) ?: DEFAULT_PIN
+        // Bei jedem Start neu: Eine feste PIN könnte jede andere App auf dem Gerät kennen
+        val pin = generatePin()
         val profileName = intent?.getStringExtra(EXTRA_PROFILE_NAME) ?: "Profil"
 
         createNotificationChannel()
@@ -56,20 +64,31 @@ class LoopbackSyncService : Service() {
         try {
             val repo = ContactsRepository(applicationContext)
             server?.stop()
-            server = LoopbackSyncServer(port = port, pin = pin) {
-                val contacts = repo.loadAllLocalContacts().map { it.contact }
-                SyncPayload(
-                    sourceProfile = profileName,
-                    contacts = contacts
-                )
-            }
+            server = LoopbackSyncServer(
+                port = port,
+                pin = pin,
+                payloadProvider = {
+                    SyncPayload(
+                        sourceProfile = profileName,
+                        contacts = repo.loadAllLocalContacts().map(repo::withPhoto)
+                    )
+                },
+                onDelivered = { finishFromServerThread("Kontakte übertragen – Server beendet.") },
+                onLockedOut = {
+                    finishFromServerThread("Zu viele falsche PIN-Eingaben – Server zur Sicherheit beendet.", isError = true)
+                }
+            )
             server?.start(serviceScope)
-            _serverState.value = ServerStatus(running = true, port = port, pin = pin, error = null)
+            _serverState.value = ServerStatus(running = true, port = port, pin = pin)
+            autoStopJob?.cancel()
+            autoStopJob = serviceScope.launch {
+                delay(AUTO_STOP_MS)
+                finishFromServerThread("Nicht abgerufen – Server nach ${AUTO_STOP_MS / 60_000} Minuten beendet.")
+            }
         } catch (e: Exception) {
             _serverState.value = ServerStatus(
                 running = false,
                 port = port,
-                pin = pin,
                 error = "Server-Start fehlgeschlagen: ${e.localizedMessage ?: e.javaClass.simpleName}"
             )
             stopSelf()
@@ -78,10 +97,25 @@ class LoopbackSyncService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun stopServerAndSelf() {
+    private fun finishFromServerThread(message: String, isError: Boolean = false) {
+        mainExecutor.execute {
+            if (server == null) return@execute
+            stopServerAndSelf(
+                ServerStatus(message = message.takeUnless { isError }, error = message.takeIf { isError })
+            )
+        }
+    }
+
+    /** Android 15+ begrenzt dataSync-Dienste zeitlich und beendet die App, wenn sie darauf nicht reagiert. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopServerAndSelf()
+    }
+
+    private fun stopServerAndSelf(finalStatus: ServerStatus = ServerStatus()) {
+        autoStopJob?.cancel()
         server?.stop()
         server = null
-        _serverState.value = _serverState.value.copy(running = false)
+        _serverState.value = finalStatus
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -126,6 +160,8 @@ class LoopbackSyncService : Service() {
             .setContentTitle("Kontakt-Sync bereit ($profileName)")
             .setContentText("Lokal 127.0.0.1:$port · PIN: $pin")
             .setOngoing(true)
+            // PIN nicht auf dem Sperrbildschirm zeigen
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stoppen", stopIntent)
             .build()
@@ -134,7 +170,9 @@ class LoopbackSyncService : Service() {
     data class ServerStatus(
         val running: Boolean = false,
         val port: Int = DEFAULT_PORT,
-        val pin: String = DEFAULT_PIN,
+        /** Nur gesetzt, solange der Server läuft. */
+        val pin: String? = null,
+        val message: String? = null,
         val error: String? = null
     )
 
@@ -142,15 +180,20 @@ class LoopbackSyncService : Service() {
         const val ACTION_START = "io.github.profilkontaktsync.START_SERVER"
         const val ACTION_STOP = "io.github.profilkontaktsync.STOP_SERVER"
         const val EXTRA_PORT = "extra_port"
-        const val EXTRA_PIN = "extra_pin"
         const val EXTRA_PROFILE_NAME = "extra_profile_name"
 
         const val DEFAULT_PORT = 18472
-        const val DEFAULT_PIN = "246810"
         private const val CHANNEL_ID = "loopback_sync_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val AUTO_STOP_MS = 5 * 60_000L
+
+        private fun generatePin(): String = "%06d".format(Locale.US, SecureRandom().nextInt(1_000_000))
 
         private val _serverState = MutableStateFlow(ServerStatus())
         val serverState: StateFlow<ServerStatus> = _serverState
+
+        fun clearMessages() {
+            _serverState.update { it.copy(message = null, error = null) }
+        }
     }
 }

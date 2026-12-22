@@ -18,7 +18,7 @@ object LoopbackSyncClient {
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 3500
-                    readTimeout = 8000
+                    readTimeout = 60_000 // Der Server lädt vor der Antwort alle Kontakte samt Fotos
                     setRequestProperty("X-Sync-PIN", pin)
                     setRequestProperty("Accept", "application/json")
                 }
@@ -26,7 +26,7 @@ object LoopbackSyncClient {
                 try {
                     val code = conn.responseCode
                     if (code == 401) {
-                        error("Falsche Sync-PIN. Bitte pruefe, ob in beiden Profilen dieselbe PIN eingestellt ist.")
+                        error("Falsche PIN. Gib die PIN ein, die im anderen Profil gerade angezeigt wird.")
                     }
                     if (code != 200) {
                         error("Server antwortete mit HTTP $code.")
