@@ -5,6 +5,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// Fester Schlüssel aus den GitHub-Secrets. Ohne ihn wird der Debug-Key benutzt: Der ist auf den
+// GitHub-Runnern jedes Mal neu, solche APKs lassen sich nicht als Update installieren.
+val releaseKeystore = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }?.takeIf { it.exists() }
+
 android {
     namespace = "io.github.profilkontaktsync"
     compileSdk = 35
@@ -21,6 +25,17 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -28,9 +43,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Falls kein eigener Keystore hinterlegt ist, mit Debug-Key signieren,
-            // damit die APK direkt auf GrapheneOS installiert werden kann.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
         debug {
             isMinifyEnabled = false
